@@ -1,0 +1,1438 @@
+---
+title: "Depression Contagion Model and Scenarios"
+output: html_document
+date: "2026-02-22"
+---
+
+```{r setup, include=FALSE}
+# --- STEP 0: LOAD LIBRARIES ---
+# Ensure these are installed: 
+
+# Define the list of required packages
+required_packages <- c("dplyr", "tidyr", "readr", "janitor", "stringr", 
+                       "ggplot2", "scales", "viridis", "RColorBrewer")
+
+# Identify and install any missing packages
+new_packages <- required_packages[!(required_packages %in% installed.packages()[,"Package"])]
+if(length(new_packages) > 0) {
+  install.packages(new_packages)
+}
+
+# Load all required packages
+lapply(required_packages, library, character.only = TRUE)
+```
+# ONE ON ONE SIMULATION IN A HETEROGENEOUS POPULATION
+*DESCRIPTION*: This script simulates the spread of depression through a demographically realistic population. The model includes:
+
+1. A heterogeneous agent population based on age and gender (aged +5)
+2. Precipitant depressive events with vulnerability based on demographics.
+3. A "well-mixed" (mean-field) model where agents interact in random pairs each week.
+4. An opinion dynamics model for social contagion, applied sequentially.
+5. A mechanism for treatment assignment and efficacy.
+
+*WORKFLOW*:
+
+Section 1: Set up global parameters.
+Section 2: Synthesize the population.
+Section 3: Prepare data structures for the simulation loop.
+Section 4: Run the main simulation loop.
+Section 5: Process and analyze the final results.
+Section 6: Visualize the results.
+
+## Section 1: Global Parameters
+```{r global_parameters}
+# --- Simulation Control ---
+num_agents <- 5000   # Number of individuals (agents) in the population
+num_weeks  <- 520    # Number of simulation weeks (~10 years)
+set.seed(2409)        # Set seed for reproducibility (5 semillas diferentes)
+
+# --- Model Parameters ---
+depression_threshold <- 0.7   # Depression threshold (state > threshold is considered depressed)
+
+# --- Vulnerability Parameters (Weekly probability of a precipitant event) ---
+prob_female_10to19  <- 0.00063
+prob_male_10to19    <- 0.00050
+prob_female_seniors <- 0.00047 # Age 60+
+prob_male_seniors   <- 0.00038 # Age 60+
+prob_female_adults  <- 0.00031 # (20-59)
+prob_male_adults    <- 0.00025 # (20-59)
+prob_female_5to9    <- 0.00006
+prob_male_5to9      <- 0.00005
+
+# --- Social Interaction and Treatment Parameters ---
+nu_male   <- 0.0744 #Calculated based on contagion paper
+nu_female <- nu_male #Scenario where both genders are affected the same
+
+
+# Recovery factor: susceptibility of the more depressed individual
+mu_male   <- nu_male/2 #2 ratio regarding how much contagious something is
+mu_female <- nu_female/2
+
+
+# The fixed fraction of the population that will participate in an interaction to make RANDOM PAIRS
+gamma <- 0.2
+
+# --- Treatment Efficacy: state is multiplied by psi ---
+psi <- 0.9864
+
+# A 23% dropout rate over 6 months (26 weeks) is equivalent to a ~1% weekly dropout probability.
+# Calculation: 1 - (1 - 0.23)^(1/26)
+weekly_dropout_prob <- 0.01
+
+# When a treated node experiences an SLE, their state increases by this amount instead of going to 1.
+tau <- 0.3
+
+# Homophily level
+alpha <- 0.5 #alpha = 1 is perfect homophily, alpha = 0 is random, alpha = -1 is heterophily
+```
+
+# Section 2.1: Population Synthesis from INEGI Data (2022)
+```{r population_synthesis}
+cat("STEP 2: Synthesizing population...\n")
+cat("Processing demographic data from INEGI...\n")
+tryCatch({
+    demographics_raw_df <- read_csv("INEGIMexicoDemog.csv")
+    demographics_df <- clean_names(demographics_raw_df)
+
+    long_format_df <- demographics_df %>%
+      pivot_longer(cols = c(mujer, hombre), names_to = "gender", values_to = "population") %>%
+      filter(!is.na(population)) %>%
+      mutate(gender = ifelse(gender == "mujer", "Female", "Male"))
+
+    expanded_ages_df <- data.frame()
+    for (i in 1:nrow(long_format_df)) {
+      row_data <- long_format_df[i, ]
+      age_range  <- row_data$rango_de_edad
+      gender     <- row_data$gender
+      population <- row_data$population
+      if (str_detect(age_range, "[YyMm]")) {
+        start_age <- as.numeric(str_extract(age_range, "\\d+")); end_age <- 110
+      } else {
+        ages <- as.numeric(unlist(str_split(age_range, "A|a"))); start_age <- ages[1]; end_age <- ages[2]
+      }
+      if (!is.na(start_age) && !is.na(end_age)) {
+          years <- seq(start_age, end_age)
+          pop_per_year <- population / length(years)
+          expanded_ages_df <- rbind(expanded_ages_df, data.frame(Age = years, Gender = gender, Population = pop_per_year))
+      }
+    }
+
+    # Create the complete probability table
+    probability_table <- expanded_ages_df %>%
+      group_by(Age, Gender) %>% summarise(Population = sum(Population), .groups = "drop") %>%
+      mutate(Prob = Population / sum(Population))
+
+    # --- VISUALIZATION OF SIMULATED POPULATION (Full N before filtering) ---
+    # We generate a temporary full population just for the pyramid plot
+    temp_full_pop <- sample(1:nrow(probability_table), size = num_agents, replace = TRUE, prob = probability_table$Prob)
+    temp_full_pop_df <- data.frame(Age = probability_table$Age[temp_full_pop], Gender = probability_table$Gender[temp_full_pop])
+
+    age_gender_counts_df <- temp_full_pop_df %>%
+      count(Age, Gender, name = "Count")
+    pyramid_data_df <- age_gender_counts_df %>%
+      mutate(Count = ifelse(Gender == "Male", -Count, Count))
+    pyramid_colors <- c("Female" = "#960018", "Male" = "orange")
+
+    population_pyramid_plot <- ggplot(pyramid_data_df, aes(x = Age, y = Count, fill = Gender)) +
+      geom_col() + coord_flip() + scale_fill_manual(values = pyramid_colors) +
+      scale_y_continuous(labels = function(y) abs(y), limits = max(abs(pyramid_data_df$Count)) * c(-1, 1)) +
+      labs(title = "Population Pyramid of Simulated Agents (Full Demographics)",
+           subtitle = paste("Based on INEGI data, N =", num_agents),
+           x = "Age", y = "Number of Individuals", fill = "Gender") +
+      theme_minimal(base_size = 14) +
+      theme(legend.position = "bottom", plot.title = element_text(face = "bold"))
+    
+    print(population_pyramid_plot)
+    rm(temp_full_pop, temp_full_pop_df, age_gender_counts_df, pyramid_data_df, population_pyramid_plot) # Clean up temp data
+
+    # --- FILTER 0-4 AGE GROUP FOR SIMULATION ---
+    probability_table <- probability_table %>% 
+      filter(Age > 4) %>%
+      mutate(Prob = Prob / sum(Prob)) # Re-normalize probabilities
+    cat("NOTE: 0-4 age group filtered out. Population will be sampled from ages 5+.\n")
+    # --- ---
+
+    generate_demographic_population <- function(n_sim, prob_table_gen) {
+      samples <- sample(1:nrow(prob_table_gen), size = n_sim, replace = TRUE, prob = prob_table_gen$Prob)
+      data.frame(Node = 1:n_sim, Age = prob_table_gen$Age[samples], Gender = prob_table_gen$Gender[samples])
+    }
+
+    population_df <- generate_demographic_population(num_agents, probability_table)
+    cat("Population (age 5+) successfully generated from INEGI data.\n")
+
+}, error = function(e) {
+    stop("Error processing INEGI file. Please check the file path and format. Original error: ", e$message)
+})
+```
+#Section 2.3: Vulnerability Group Segmentation
+```{r}
+# Assign individual vulnerability based on demographics
+individual_event_prob <- case_when(
+  population_df$Gender == "Female" & between(population_df$Age, 10, 19) ~ prob_female_10to19,
+  population_df$Gender == "Male"   & between(population_df$Age, 10, 19) ~ prob_male_10to19,
+  population_df$Gender == "Female" & population_df$Age >= 60            ~ prob_female_seniors,
+  population_df$Gender == "Male"   & population_df$Age >= 60            ~ prob_male_seniors,
+  population_df$Gender == "Female" & between(population_df$Age, 5, 9)   ~ prob_female_5to9,
+  population_df$Gender == "Male"   & between(population_df$Age, 5, 9)   ~ prob_male_5to9,
+  population_df$Gender == "Female"                                   ~ prob_female_adults,
+  TRUE                                                               ~ prob_male_adults
+)
+population_df$Event_Prob <- individual_event_prob
+
+# Assigns each individual to one of 8 specific vulnerability groups
+population_df <- population_df %>%
+  mutate(
+    Vulnerability_Group = case_when(
+      Gender == "Female" & between(Age, 5, 9)   ~ "Female (5-9)",
+      Gender == "Male"   & between(Age, 5, 9)   ~ "Male (5-9)",
+      Gender == "Female" & between(Age, 10, 19) ~ "Female (10-19)",
+      Gender == "Male"   & between(Age, 10, 19) ~ "Male (10-19)",
+      Gender == "Female" & between(Age, 20, 59) ~ "Female (Adults 20-59)",
+      Gender == "Male"   & between(Age, 20, 59) ~ "Male (Adults 20-59)",
+      Gender == "Female" & Age >= 60            ~ "Female (Seniors 60+)",
+      Gender == "Male"   & Age >= 60            ~ "Male (Seniors 60+)",
+      TRUE                                     ~ "Other" # Fallback
+    )
+  )
+cat("Detailed vulnerability groups (8) assigned.\n")
+
+# --- Calculate Theoretical Random Homophily for 8 Groups ---
+cat("Calculating the theoretical baseline for random mixing...\n")
+group_sizes <- table(population_df$Vulnerability_Group)
+group_proportions <- group_sizes / num_agents
+H_random <- sum(group_proportions^2)
+cat(paste("Theoretical random homophily (H_random) for this 8-group population is:", round(H_random, 4), "\n"))
+
+pi_random <- 1 - H_random # Probability of random cross-group interaction
+cat(paste("Theoretical random mixing (pi_random) for this 8-group population is:", round(pi_random, 4), "\n\n"))
+```
+#Section 2.4: Assigning Initial States
+```{r}
+cat("STEP 2.4: Assigning initial states...\n")
+
+# Assign initial depression state
+initial_state <- runif(num_agents, 0, depression_threshold) # All nodes start non-depressed
+num_initial_depressed <- round(0.038 * num_agents) # Target 3.8% prevalence
+
+if (num_initial_depressed > 0) {
+    # Find nodes eligible for depression (age > 4) ### might be innecesary because we already filtered the +4 age while simulating the population
+    eligible_node_ids <- which(population_df$Age > 4)
+    num_to_select <- min(num_initial_depressed, length(eligible_node_ids))
+    
+    if (num_to_select > 0) {
+        depressed_nodes <- sample(eligible_node_ids, size = num_to_select)
+        # Assign a random depressed state
+        initial_state[depressed_nodes] <- runif(num_to_select, min = depression_threshold, max = 1)
+    }
+}
+population_df$Initial_State <- initial_state
+cat("Population initial states assigned.\n\n")
+```
+
+
+
+# Section 3: Simulation Preparation
+```{r simulation_prep}
+cat("STEP 3: Preparing data structures for simulation...\n")
+
+# 1. Initialize the 'Current State' Vector
+# We pull the starting depression levels (0 to 1) assigned during the population synthesis step.
+# This vector will be overwritten in every iteration of the loop to represent the "now."
+current_state <- population_df$Initial_State
+
+# 2. Initialize Results Logging
+# We use a list to store data frames. This is more memory-efficient than growing a single
+# data frame row-by-row inside a loop. We start by saving Iteration 0 (the baseline).
+partial_results <- list(
+  data.frame(Node = 1:num_agents, Iteration = 0, State = current_state)
+)
+
+# 3. Create the Treatment Matrix
+# A pre-allocated matrix is much faster than a data frame for lookups during the loop.
+# Dimensions: Rows = Agents, Columns = Weeks (plus 1 for the initial state).
+# A value of '1' means the agent is receiving professional help that week; '0' means they are not.
+treatment_matrix <- matrix(0, nrow = num_agents, ncol = num_weeks + 1,
+                           dimnames = list(NULL, paste0("Iteration_", 0:num_weeks)))
+
+# 4. Assign Initial Treatment (Policy Setup)
+# We identify who starts the simulation already depressed (State >= threshold).
+candidate_ids_0 <- which(current_state >= depression_threshold)
+
+if (length(candidate_ids_0) > 0) {
+    # Policy Assumption: The healthcare system has finite capacity.
+    # In this model, we assume we can only treat ~33% (1/3) of the depressed population at any time.
+    num_treated_0 <- ceiling(length(candidate_ids_0) / 3)
+    
+    # Randomly select which of the depressed agents get one of the limited spots.
+    nodes_to_treat_0 <- if (length(candidate_ids_0) == 1) candidate_ids_0 else sample(candidate_ids_0, num_treated_0)
+    
+    # Mark them as active in the treatment matrix for the start (Column 1).
+    treatment_matrix[nodes_to_treat_0, 1] <- 1
+}
+
+# 5. Initialize Diagnostic Logs
+# 'precipitant_events_log': Stores who had a "Stressful Life Event" (SLE) and when. 
+# Using a list because the number of events per week varies wildly.
+precipitant_events_log <- list()
+
+# 'clamping_log': Tracks mathematical artifacts. If the formulas push a state below 0 or above 1,
+# we "clamp" it back. High clamping counts indicate the model parameters (nu/mu) might be too aggressive.
+clamping_log <- data.frame()
+
+# 'phi_log': Stores the Mixing Index (Homophily) for every week.
+# Numeric vector is the most efficient storage since we just need one number per week.
+phi_log <- numeric(num_weeks)
+
+cat("Preparation complete.\n\n")
+```
+
+#Section 4: Simulation Loop
+```{r simulation loop}
+# Section 4: Simulation Loop
+cat("STEP 4: Starting simulation loop for", num_weeks, "weeks...\n")
+progress_bar <- txtProgressBar(min = 0, max = num_weeks, style = 3)
+
+for (t in 1:num_weeks) {
+    previous_state <- current_state
+    
+    # 1. Determine SLEs
+    precipitant_events_prob <- runif(N) < population_df$Event_Prob
+    nodes_with_event <- which(precipitant_events_prob)
+    if (length(nodes_with_event) > 0) {
+        precipitant_events_log[[t]] <- data.frame(Iteration = t, Node = nodes_with_event)
+    }
+
+    # 2. Apply SLE effects
+    current_state <- previous_state
+    if (length(nodes_with_event) > 0) {
+        nodes_in_treatment_this_week <- which(treatment_matrix[, t] == 1)
+        untreated_nodes_with_event <- setdiff(nodes_with_event, nodes_in_treatment_this_week)
+        treated_nodes_with_event   <- intersect(nodes_with_event, nodes_in_treatment_this_week)
+        
+        if (length(untreated_nodes_with_event) > 0) {
+            current_state[untreated_nodes_with_event] <- 1
+        }
+        if (length(treated_nodes_with_event) > 0) {
+            current_state[treated_nodes_with_event] <- previous_state[treated_nodes_with_event] + 
+                                                      (1 - previous_state[treated_nodes_with_event]) * tau
+        }
+    }
+
+    # 3. Calculate social influence
+    num_interactions <- round(num_agents * gamma) / 2
+    
+    if (num_interactions > 0) {
+        group_a <- sample(1:num_agents, num_interactions, replace = TRUE)
+        group_b <- numeric(num_interactions)
+        
+        # --- NEW PAIRING LOGIC (HOMOPHILY / HETEROPHILY / RANDOM) ---
+        for (k in 1:num_interactions) {
+            i <- group_a[k]
+            agent_i_group <- population_df$Vulnerability_Group[i]
+            
+            # Determine the pool of potential partners
+            if (alpha > 0) {
+                # --- HOMOPHILY ---
+                # With probability alpha, choose from in-group. Otherwise, choose randomly.
+                if (runif(1) < alpha) {
+                    # Homophilic Choice
+                    pool <- which(population_df$Vulnerability_Group == agent_i_group & 1:num_agents != i)
+                } else {
+                    # Random Choice
+                    pool <- which(1:num_agents != i)
+                }
+            } else if (alpha < 0) {
+                # --- HETEROPHILY ---
+                # With probability abs(alpha), choose from out-group. Otherwise, choose randomly.
+                if (runif(1) < abs(alpha)) {
+                    # Heterophilic Choice (anyone NOT in the group)
+                    pool <- which(population_df$Vulnerability_Group != agent_i_group)
+                } else {
+                    # Random Choice
+                    pool <- which(1:num_agents != i)
+                }
+            } else {
+                # --- RANDOM (alpha == 0) ---
+                pool <- which(1:num_agents != i)
+            }
+            
+            # Failsafe: If the chosen pool is empty (e.g., trying to pick from an empty in-group),
+            # default to a random choice from everyone else.
+            if (length(pool) == 0) {
+                pool <- which(1:num_agents != i)
+            }
+            
+            # Sample the partner from the chosen pool
+            group_b[k] <- sample(pool, 1)
+        }
+        active_edge_indices <- cbind(group_a, group_b)
+        # --- END OF NEW PAIRING LOGIC ---
+
+    } else {
+        active_edge_indices <- matrix(0, 0, 2)
+    }
+    
+    # 4. Apply social influence
+    total_interactions_this_week <- 0
+    cross_group_interactions_this_week <- 0
+    
+    if (nrow(active_edge_indices) > 0) {
+        for (k in seq_len(nrow(active_edge_indices))) {
+            i <- active_edge_indices[k, 1]
+            j <- active_edge_indices[k, 2]
+            
+            # Log interaction for mixing calculation
+            total_interactions_this_week <- total_interactions_this_week + 1
+            if (population_df$Vulnerability_Group[i] != population_df$Vulnerability_Group[j]) {
+                cross_group_interactions_this_week <- cross_group_interactions_this_week + 1
+            }
+
+            # Get gender-specific parameters
+            nu_i <- if (population_df$Gender[i] == "Female") nu_female else nu_male
+            mu_i <- if (population_df$Gender[i] == "Female") mu_female else mu_male
+            nu_j <- if (population_df$Gender[j] == "Female") nu_female else nu_male
+            mu_j <- if (population_df$Gender[j] == "Female") mu_female else mu_male
+            
+            state_i <- current_state[i]
+            state_j <- current_state[j]
+            
+            change_i <- 0
+            change_j <- 0
+            
+            if (state_i <= state_j) { change_i <- -nu_i * (state_i - state_j) }
+            else { change_i <- -mu_i * (state_i - state_j) }
+            
+            if (state_j <= state_i) { change_j <- -nu_j * (state_j - state_i) }
+            else { change_j <- -mu_j * (state_j - state_i) }
+            
+            current_state[i] <- current_state[i] + change_i
+            current_state[j] <- current_state[j] + change_j
+        }
+    }
+
+    # 5. Calculate and log the mixing index (phi)
+    if (total_interactions_this_week > 0) {
+      eta_this_week <- cross_group_interactions_this_week / total_interactions_this_week
+      phi_log[t] <- eta_this_week / pi_random
+    } else {
+      phi_log[t] <- NA 
+    }
+    
+    # 6. Apply treatment
+    nodes_in_treatment_this_week <- which(treatment_matrix[, t] == 1)
+    if (length(nodes_in_treatment_this_week) > 0) {
+        current_state[nodes_in_treatment_this_week] <- current_state[nodes_in_treatment_this_week] * psi
+    }
+    
+    # 7. Clamping
+    state_before_clamping <- current_state
+    current_state <- pmax(0, pmin(1, state_before_clamping))
+    
+    clamped_up   <- sum(state_before_clamping > 1)
+    clamped_down <- sum(state_before_clamping < 0)
+    if (clamped_up > 0 || clamped_down > 0) {
+        clamping_log <- rbind(clamping_log, data.frame(
+          Iteration = t, Clamped_Up = clamped_up, Clamped_Down = clamped_down,
+          Total_Clamped = clamped_up + clamped_down
+        ))
+    }
+
+    # 8. Assign treatment for NEXT iteration
+    if ((t + 1) <= ncol(treatment_matrix)) {
+        nodes_in_treatment_this_week <- which(treatment_matrix[, t] == 1)
+        nodes_eligible_to_continue <- nodes_in_treatment_this_week[current_state[nodes_in_treatment_this_week] >= depression_threshold]
+        
+        if (length(nodes_eligible_to_continue) > 0) {
+            dropout_check <- runif(length(nodes_eligible_to_continue)) < weekly_dropout_prob
+            nodes_actually_continuing <- nodes_eligible_to_continue[!dropout_check]
+        } else {
+            nodes_actually_continuing <- integer(0)
+        }
+        
+        all_depressed_nodes <- which(current_state >= depression_threshold)
+        treatment_capacity <- ceiling(length(all_depressed_nodes) / 3)
+        
+        num_continuing <- length(nodes_actually_continuing)
+        num_vacancies <- treatment_capacity - num_continuing
+        
+        treatment_matrix[, t + 1] <- 0
+        if (num_continuing > 0) {
+            treatment_matrix[nodes_actually_continuing, t + 1] <- 1
+        }
+        
+        if (num_vacancies > 0) {
+            new_candidate_nodes <- setdiff(all_depressed_nodes, nodes_actually_continuing)
+            
+            if (length(new_candidate_nodes) > 0) {
+                num_newly_treated <- min(length(new_candidate_nodes), num_vacancies)
+                newly_treated_nodes <- if (length(new_candidate_nodes) == 1) new_candidate_nodes else sample(new_candidate_nodes, num_newly_treated)
+                treatment_matrix[newly_treated_nodes, t + 1] <- 1
+            }
+        }
+    }
+    
+    # 9. Save results
+    partial_results[[t + 1]] <- data.frame(Node = 1:num_agents, Iteration = t, State = current_state)
+    setTxtProgressBar(progress_bar, t)
+}
+close(progress_bar)
+cat("Simulation complete.\n\n")
+```
+
+# Section 5: Post-Processing and Clamping Verification
+```{r post_processing}
+cat("STEP 5: Post-processing results...\n")
+
+results_df_long <- bind_rows(partial_results)
+
+treatment_df_long <- as.data.frame(treatment_matrix) %>%
+  mutate(Node = 1:num_agents) %>%
+  pivot_longer(cols = -Node, names_to = "Iteration_Name", values_to = "Treatment") %>%
+  mutate(Iteration = as.integer(sub("Iteration_", "", Iteration_Name))) %>%
+  select(Node, Iteration, Treatment)
+
+analysis_df <- results_df_long %>%
+  left_join(population_df %>% select(Node, Age, Gender, Vulnerability_Group), by = "Node") %>%
+  left_join(treatment_df_long, by = c("Node", "Iteration")) %>%
+  mutate(
+    Node_Status = case_when(
+      State < depression_threshold ~ "Not Depressed",
+      State >= depression_threshold & Treatment == 1 ~ "Depressed, With Treatment",
+      State >= depression_threshold & Treatment == 0 ~ "Depressed, No Treatment",
+      TRUE ~ "Other"
+    ),
+    # MODIFIED: Updated breaks and labels to reflect 5+ population
+    Age_Group = cut(Age,
+                   breaks = c(4, 9, 19, 59, Inf),
+                   labels = c("5-9", "10-19", "20-59", "60+"))
+  )
+cat("Post-processing complete. Master analysis dataframe created.\n\n")
+
+# --- Clamping Verification ---
+cat("### Clamping Verification ###\n\n")
+if (nrow(clamping_log) > 0) {
+    cat("Preview of clamping data frame:\n")
+    print(head(clamping_log))
+    total_clamping_events <- sum(clamping_log$Total_Clamped)
+    avg_clamped_per_iteration <- mean(clamping_log$Total_Clamped)
+    cat(paste("Total clamping even<ts:", total_clamping_events, "\n"))
+    cat(paste("Average nodes affected by clamping per iteration:", round(avg_clamped_per_iteration, 2), "\n\n"))
+
+    clamping_plot <- ggplot(clamping_log, aes(x = Iteration, y = Total_Clamped)) +
+      geom_line(color = "tomato", linewidth = 1) +
+      geom_point(color = "tomato", alpha = 0.6) +
+      labs(title = "Nodes Affected by Clamping Each Iteration",
+           x = "Iteration (Week)", y = "# of Nodes with Clamped State") +
+      theme_minimal(base_size = 14)
+    print(clamping_plot)
+} else {
+    cat("No clamping events were recorded during the simulation.\n")
+}
+```
+
+# Section 6: Visualization of Results
+```{r visualization}
+cat("STEP 6: Generating visualizations...\n")
+
+status_colors <- c("Not Depressed" = "gray60",
+                   "Depressed, No Treatment" = "orange",
+                   "Depressed, With Treatment" = "steelblue")
+plot_theme <- theme_minimal(base_size = 14) + theme(legend.position = "bottom")
+
+# 1.1) Evolution of average depressive state by Node Status
+# ROBUST: Added complete() to ensure all categories are plotted
+plot1_1_data <- analysis_df %>%
+  group_by(Iteration, Node_Status) %>%
+  summarise(Avg_State = mean(State, na.rm = TRUE), .groups = "drop") %>%
+  filter(Node_Status != "Other") %>%
+  complete(Iteration, Node_Status, fill = list(Avg_State = NA)) 
+
+plot1_1 <- ggplot(plot1_1_data, aes(x = Iteration, y = Avg_State, color = Node_Status)) +
+  geom_line(linewidth = 1.2) +
+  scale_color_manual(values = status_colors) +
+  labs(title = "Model 4: Average State by Node Status", x = "Week", y = "Average Depression State", color = "Node Status") +
+  plot_theme
+
+# 1.2) Evolution of population percentage by Node Status
+# ROBUST: Added complete() to ensure all categories are plotted
+plot1_2_data <- analysis_df %>%
+  count(Iteration, Node_Status) %>%
+  filter(Node_Status != "Other") %>%
+  complete(Iteration, Node_Status, fill = list(n = 0)) %>%
+  mutate(Percentage = n / num_agents)
+
+plot1_2 <- ggplot(plot1_2_data, aes(x = Iteration, y = Percentage, color = Node_Status)) +
+  geom_line(linewidth = 1.2, alpha = 0.8) +
+  scale_color_manual(values = status_colors) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(title = "Model 4: Population Percentage by Node Status", x = "Week", y = "Percentage of Population", color = "Node Status") +
+  plot_theme
+
+# 2.1) Evolution of average mental state by Gender
+plot2a <- analysis_df %>%
+  group_by(Iteration, Gender) %>%
+  summarise(Avg_State = mean(State, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = Iteration, y = Avg_State, color = Gender)) +
+  geom_line(linewidth = 1.2) +
+  scale_color_manual(values = c("Female" = "orange", "Male" = "#009E73")) + 
+  labs(title = "Model 4: Average State by Gender", x = "Week", y = "Average Depression State", color = "Gender") +
+  plot_theme
+
+# 2.2) Evolution of average mental state by Age Group
+plot2b <- analysis_df %>%
+  group_by(Iteration, Age_Group) %>%
+  summarise(Avg_State = mean(State, na.rm = TRUE), .groups = 'drop') %>%
+  ggplot(aes(x = Iteration, y = Avg_State, color = Age_Group)) +
+  geom_line(linewidth = 1.2, alpha = 0.8) +
+  scale_color_viridis_d(option = "plasma", name = "Age Group") +
+  labs(title = "Model 4: Average State by Age Group", x = "Week", y = "Average Depression State") +
+  coord_cartesian(ylim = c(0, 1)) +
+  plot_theme
+
+# 3) Evolution of average mental state by detailed Age and Gender groups
+plot_data_detailed <- analysis_df %>%
+  group_by(Iteration, Vulnerability_Group) %>%
+  summarise(Avg_State = mean(State, na.rm = TRUE), .groups = 'drop')
+
+plot3 <- ggplot(plot_data_detailed, aes(x = Iteration, y = Avg_State, color = Vulnerability_Group)) +
+  geom_line(linewidth = 1.1, alpha = 0.8) +
+  scale_color_viridis_d(option = "turbo", name = "Vulnerability Group") +
+  labs(title = "Model 4: Average State by Detailed Vulnerability Group", x = "Week", y = "Average Depression State") +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "bottom") +
+  guides(color = guide_legend(nrow = 2, byrow = TRUE)) # Now 8 groups, 2 rows is good
+
+# 4) Violin plot of state distribution at key weeks
+key_weeks <- seq(from = 0, to = num_weeks, by = 52)
+if (num_weeks %% 52 != 0) {
+  key_weeks <- c(key_weeks, num_weeks)
+}
+
+plot4 <- analysis_df %>%
+  filter(Iteration %in% key_weeks) %>%
+  ggplot(aes(x = factor(Iteration), y = State, fill = factor(Iteration))) +
+  geom_violin(trim = FALSE, alpha = 0.7) +
+  geom_boxplot(width = 0.1, fill = "white", outlier.shape = NA) +
+  scale_fill_viridis_d() +
+  labs(title = "Model 4: Distribution of Depression States at Yearly Intervals", x = "Week", y = "Average Depression State") +
+  plot_theme + theme(legend.position = "none")
+
+# 5) Trajectories of 10 random individuals
+random_nodes <- sample(1:num_agents, 10)
+plot5 <- analysis_df %>%
+  filter(Node %in% random_nodes) %>%
+  mutate(Node_Label = paste0("Node ", Node, " (", Gender, ", ", Age, " yrs)")) %>%
+  ggplot(aes(x = Iteration, y = State, group = Node_Label, color = Node_Label)) +
+  geom_line(alpha = 0.8, linewidth = 1) +
+  scale_color_viridis_d(option = "turbo") +
+  labs(title = "Model 4: State Evolution of 10 Random Individuals", x = "Week", y = "Depression State", color = "Individual (Gender, Age)") +
+  plot_theme +
+  guides(color = guide_legend(ncol = 2))
+
+# 6) Depressed node counts at start, middle, and end
+# ROBUST: Changed to use summarise and complete to handle zero counts
+key_snapshots <- c(0, round(num_weeks / 2), num_weeks)
+plot6_data <- analysis_df %>%
+  filter(Iteration %in% key_snapshots) %>%
+  group_by(Iteration, Node_Status, Vulnerability_Group) %>%
+  summarise(Count = sum(State >= depression_threshold), .groups = "drop") %>%
+  complete(Iteration, Node_Status, Vulnerability_Group, fill = list(Count = 0)) %>%
+  filter(Node_Status != "Other" & Node_Status != "Not Depressed") %>%
+  mutate(
+    Iteration_Label = factor(
+      Iteration,
+      levels = key_snapshots,
+      labels = c("Initial", "Middle", "Final")
+    )
+  )
+
+plot6 <- ggplot(plot6_data, aes(x = Node_Status, y = Count, fill = Vulnerability_Group)) +
+  geom_col(position = "stack") + 
+  facet_wrap(~ Iteration_Label) +
+  scale_fill_viridis_d(option = "turbo", name = "Vulnerability Group") +
+  labs(title = "Model 4: Composition of Depressed Nodes at Key Snapshots",
+       subtitle = "Bars show breakdown by vulnerability group",
+       x = "Status of Depressed Nodes", y = "Number of Nodes") +
+  plot_theme +
+  theme(axis.text.x = element_text(angle = 15, hjust = 1), legend.position = "right") +
+  guides(fill = guide_legend(ncol = 1))
+
+# 7) Initial vs. final depressed counts by group
+# ROBUST: Changed to use summarise and complete to handle zero counts
+plot7_data <- analysis_df %>%
+  filter(Iteration %in% c(0, num_weeks)) %>%
+  group_by(Iteration, Age_Group, Gender) %>%
+  summarise(Count = sum(State >= depression_threshold), .groups = "drop") %>%
+  complete(Iteration, Age_Group, Gender, fill = list(Count = 0)) %>%
+  mutate(
+    Iteration_Label = factor(
+      ifelse(Iteration == 0, "Initial", "Final"),
+      levels = c("Initial", "Final")
+    )
+  )
+
+plot7 <- ggplot(plot7_data, aes(x = Age_Group, y = Count, fill = Gender)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c("Female" = "orange", "Male" = "#009E73")) +
+  facet_wrap(~ Iteration_Label) +
+  labs(title = "Model 4: Initial vs. Final Count of Depressed Nodes by Group", x = "Age Group", y = "Number of Depressed Nodes") +
+  plot_theme + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# 8) Precipitant Events Distribution per Vulnerability Group
+events_df <- bind_rows(precipitant_events_log)
+if (exists("analysis_df") && "Vulnerability_Group" %in% names(analysis_df) && nrow(events_df) > 0) {
+    events_with_group_df <- events_df %>%
+      left_join(
+        analysis_df %>% select(Node, Vulnerability_Group) %>% distinct(),
+        by = "Node"
+      )
+    yearly_event_counts <- events_with_group_df %>%
+      mutate(Year = floor((Iteration - 1) / 52) + 1) %>%
+      group_by(Year, Vulnerability_Group) %>%
+      summarise(Total_Events_Per_Year = n(), .groups = "drop")
+      
+    plot8 <- ggplot(yearly_event_counts, aes(x = Year, y = Total_Events_Per_Year, color = Vulnerability_Group)) +
+      geom_line(linewidth = 1.2) +
+      geom_point(size = 3) +
+      scale_color_viridis_d(option = "turbo", name = "Vulnerability Group") +
+      scale_x_continuous(breaks = scales::pretty_breaks(n = max(yearly_event_counts$Year, na.rm=TRUE))) +
+      labs(title = "Model 4: Total Precipitant Events per Year by Group",
+           x = "Year of Simulation", y = "Total Number of Precipitant Events") +
+      theme_minimal(base_size = 14) +
+      theme(legend.position = "bottom") +
+      guides(color = guide_legend(nrow = 2, byrow = TRUE)) # Updated to 2 rows
+
+} else {
+    cat("Could not generate Plot 8: No precipitant events occurred.\n")
+}
+
+# 9) Evolution of the Mixing Index (phi)
+phi_df <- data.frame(Iteration = 1:num_weeks, Phi = phi_log[1:num_weeks])
+
+plot9 <- ggplot(phi_df, aes(x = Iteration, y = Phi)) +
+  geom_line(color = "#8a2be2", linewidth = 1.2) +
+  geom_hline(yintercept = 1.0, linetype = "dashed", color = "black") +
+  annotate("text", x = num_weeks * 0.1, y = 1.05, label = "Random Mixing (phi = 1)", color = "black") +
+  scale_y_continuous(limits = c(0, max(phi_log, 1.2, na.rm = TRUE))) +
+  labs(title = "Evolution of the Mixing Index (phi)",
+       subtitle = "phi < 1 indicates Homophily; phi > 1 indicates Heterophily",
+       x = "Week", y = "Mixing Index (phi)") +
+  plot_theme
+
+# --- Print All Plots ---
+print(plot1_1)
+print(plot1_2)
+print(plot2a)
+print(plot2b)
+print(plot3)
+print(plot4)
+print(plot5)
+print(plot6)
+print(plot7)
+if(exists("plot8")) { print(plot8) }
+print(plot9)
+
+cat("All visualizations generated.\n")
+```
+
+# SCENARIO: HEALTHCARE CAPACITY STRESS TEST (SINGLE PASS & MONTE CARLO ANALYSIS)
+*DESCRIPTION*: This script conducts a two-phase sensitivity analysis to determine the "Burden of Disease" curve and identify the tipping point of healthcare system collapse. It builds upon the base heterogeneous ABM by systematically constraining the number of available treatment slots over a 10-year period. The model includes:
+ 
+1. A predefined set of public health investment scenarios (ranging from 100% universal coverage down to 5% severe scarcity).
+2. Dynamic capacity allocation, where available treatment slots are recalculated weekly based on current population prevalence and the tested denominator constraint.
+3. A partially assortative network (homophily alpha = 0.5) to maintain realistic social clustering.
+4. A two-phase execution: an initial single-pass loop to map the basic curve, followed by a highly optimized, vectorized Monte Carlo architecture (50 reps per scenario) to eliminate stochastic noise and generate 95% confidence intervals.
+
+*WORKFLOW*:
+
+Section 1: Define the capacity denominators and snapshot the initial baseline state.
+Section 2: Execute the Single-Pass Sensitivity Analysis across all denominators.
+Section 3: Visualize the initial Burden of Disease Curve.
+Section 4: Execute the Robust Monte Carlo Analysis (Vectorized Meta-Loop).
+Section 5: Aggregate statistics (Means, Standard Deviations, Standard Errors, CIs).
+Section 6: Visualize the Robust Analysis, identifying Linear Degradation and System Saturation regimes.
+
+
+```{r}
+# --- Section 7: System Collapse Sensitivity Analysis (Single Pass) ---
+cat("STEP 7: Running Treatment Capacity Sensitivity Analysis (The 'Burden of Disease' Curve)...\n")
+
+# 1. Define the 'Capacity Denominators' to test
+# 1 = 100% Coverage (Utopia)
+# 2 = 50%
+# 3 = 33% (Current Baseline)
+# 10 = 10% (Scarcity)
+denominators_to_test <- c(1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12, 15, 20)
+
+# 2. Create data frame to store results
+capacity_sensitivity_results <- data.frame()
+
+# 3. Snapshot initial state to ensure every run starts identically
+original_population_df <- population_df
+original_initial_state <- population_df$Initial_State
+
+# 4. Start the Meta-Loop
+meta_progress_bar <- txtProgressBar(min = 0, max = length(denominators_to_test), style = 3)
+
+for (i in 1:length(denominators_to_test)) {
+  
+  current_denom <- denominators_to_test[i]
+  
+  # --- RESET SIMULATION STATE ---
+  current_state <- original_initial_state
+  treatment_matrix <- matrix(0, nrow = num_agents, ncol = num_weeks + 1)
+  
+  # --- APPLY INITIAL TREATMENT POLICY (Using Current Denominator) ---
+  candidate_ids_0 <- which(current_state >= depression_threshold)
+  if (length(candidate_ids_0) > 0) {
+    num_treated_0 <- ceiling(length(candidate_ids_0) / current_denom)
+    nodes_to_treat_0 <- if (length(candidate_ids_0) == 1) candidate_ids_0 else sample(candidate_ids_0, num_treated_0)
+    treatment_matrix[nodes_to_treat_0, 1] <- 1
+  }
+  
+  # --- FAST SIMULATION LOOP ---
+  for (t in 1:num_weeks) {
+    previous_state <- current_state
+    
+    # 1. SLEs
+    is_event <- runif(num_agents) < population_df$Event_Prob
+    nodes_with_event <- which(is_event)
+    
+    # 2. Apply SLE Effects
+    if (length(nodes_with_event) > 0) {
+      treated_mask <- treatment_matrix[nodes_with_event, t] == 1
+      
+      # Apply to untreated (set to 1)
+      current_state[nodes_with_event[!treated_mask]] <- 1 
+      
+      # Apply to treated (buffer effect)
+      idx_treated <- nodes_with_event[treated_mask]
+      if(length(idx_treated) > 0) {
+         current_state[idx_treated] <- previous_state[idx_treated] + 
+                                       (1 - previous_state[idx_treated]) * tau
+      }
+    }
+    
+    # 3. Interactions (CONSISTENT WITH BASE MODEL: alpha = 0.5)
+    num_interactions <- round(num_agents * gamma) / 2
+    
+    if (num_interactions > 0) {
+      group_a <- sample(1:num_agents, num_interactions, replace = TRUE)
+      group_b <- numeric(num_interactions)
+      
+      homophily_rolls <- runif(num_interactions)
+      
+      for(k in 1:num_interactions) {
+          idx <- group_a[k]
+          if (homophily_rolls[k] < alpha) { # Homophily
+              pool <- which(population_df$Vulnerability_Group == population_df$Vulnerability_Group[idx] & 1:num_agents != idx)
+          } else { # Random
+              pool <- which(1:num_agents != idx)
+          }
+          if (length(pool) == 0) pool <- which(1:num_agents != idx) # Failsafe
+          group_b[k] <- sample(pool, 1)
+      }
+      
+      # Extract params
+      g_i <- population_df$Gender[group_a]
+      g_j <- population_df$Gender[group_b]
+      
+      nu_i_vec <- ifelse(g_i == "Female", nu_female, nu_male)
+      mu_i_vec <- ifelse(g_i == "Female", mu_female, mu_male)
+      nu_j_vec <- ifelse(g_j == "Female", nu_female, nu_male)
+      mu_j_vec <- ifelse(g_j == "Female", mu_female, mu_male)
+      
+      st_i <- current_state[group_a]
+      st_j <- current_state[group_b]
+      
+      # Vectorized Change Calculation
+      diff <- st_i - st_j
+      ch_i <- ifelse(st_i <= st_j, -nu_i_vec * diff, -mu_i_vec * diff)
+      ch_j <- ifelse(st_j <= st_i, -nu_j_vec * (-diff), -mu_j_vec * (-diff))
+      
+      # Apply changes
+      current_state[group_a] <- current_state[group_a] + ch_i
+      current_state[group_b] <- current_state[group_b] + ch_j
+    }
+    
+    # 4. Apply Treatment Efficacy
+    nodes_in_tx <- which(treatment_matrix[, t] == 1)
+    if (length(nodes_in_tx) > 0) {
+      current_state[nodes_in_tx] <- current_state[nodes_in_tx] * psi
+    }
+    
+    # 5. Clamping (Vectorized)
+    current_state[current_state < 0] <- 0
+    current_state[current_state > 1] <- 1
+    
+    # 6. Assign Treatment for NEXT iteration
+    if ((t + 1) <= num_weeks) {
+      active <- which(treatment_matrix[, t] == 1)
+      still_needs_help <- active[current_state[active] >= depression_threshold]
+      stays <- still_needs_help[runif(length(still_needs_help)) >= weekly_dropout_prob]
+      
+      all_sick <- which(current_state >= depression_threshold)
+      cap <- ceiling(length(all_sick) / current_denom)
+      
+      treatment_matrix[stays, t+1] <- 1
+      
+      slots <- cap - length(stays)
+      if (slots > 0) {
+        waitlist <- setdiff(all_sick, stays)
+        if (length(waitlist) > 0) {
+          new_admit <- if(length(waitlist)==1) waitlist else sample(waitlist, min(length(waitlist), slots))
+          treatment_matrix[new_admit, t+1] <- 1
+        }
+      }
+    }
+  } # End of Simulation Loop (t)
+  
+  # --- RECORD RESULTS FOR THIS SCENARIO ---
+  final_avg_state <- mean(current_state)
+  final_prevalence <- sum(current_state >= depression_threshold) / num_agents
+  
+  capacity_sensitivity_results <- rbind(capacity_sensitivity_results, data.frame(
+    Denominator = current_denom,
+    Coverage_Label = paste0("1/", current_denom),
+    Avg_State = final_avg_state,
+    Prevalence = final_prevalence
+  ))
+  
+  setTxtProgressBar(meta_progress_bar, i)
+}
+close(meta_progress_bar)
+
+# --- VISUALIZATION: The Burden of Disease Curve ---
+
+ggplot(capacity_sensitivity_results, aes(x = Denominator, y = Prevalence)) +
+  # The Line
+  geom_line(color = "#D55E00", linewidth = 1.5) +
+  geom_point(size = 3, color = "black") +
+  
+  # Add "Zone" Annotations
+  annotate("rect", xmin=0, xmax=1.5, ymin=-Inf, ymax=Inf, fill="green", alpha=0.1) +
+  annotate("text", x=1.2, y=min(capacity_sensitivity_results$Prevalence), label="Universal\nCoverage", color="darkgreen") +
+  
+  annotate("rect", xmin=2.5, xmax=3.5, ymin=-Inf, ymax=Inf, fill="blue", alpha=0.1) +
+  annotate("text", x=3, y=min(capacity_sensitivity_results$Prevalence), label="Current\nCapacity", color="blue") +
+  
+  annotate("rect", xmin=8, xmax=Inf, ymin=-Inf, ymax=Inf, fill="red", alpha=0.1) +
+  annotate("text", x=12, y=min(capacity_sensitivity_results$Prevalence), label="System\nCollapse", color="red") +
+  
+  # Scales and Labels
+  scale_x_continuous(breaks = denominators_to_test, 
+                     labels = paste0("1/", denominators_to_test)) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  
+  labs(title = "The Burden of Disease Curve: When does the System Collapse?",
+       subtitle = paste("Sensitivity Analysis on Treatment Capacity (N =", num_agents, "agents)"),
+       x = "Public Health Investment (Denominator)",
+       y = "Final Prevalence of Depression (after 10 years)") +
+  
+  theme_minimal(base_size = 9) +
+  theme(panel.grid.minor = element_blank())
+```
+
+```{r}
+# --- Section 8: Robust Healthcare Capacity Stress Test (Monte Carlo) ---
+cat("STEP 8: Running ROBUST Sensitivity Analysis (50 Reps per Point, 10 Years)...\n")
+cat("This will run FAST using fully vectorized random mixing (alpha = 0)...\n")
+
+# 1. SETUP PARAMETERS
+# ---------------------------------------------------------
+num_repeats <- 50        # Number of times to run EACH denominator
+num_weeks_long <- 520   # 10 Years
+denominators_to_test <- c(1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12, 15, 20)
+
+alpha <- 0 # Set to 0 for random mixing and blazing fast execution
+
+# Create a container for the raw data
+monte_carlo_results <- data.frame()
+
+# Snapshot initial state to ensure consistency across runs
+original_population_df <- population_df
+original_initial_state <- population_df$Initial_State
+
+# 2. THE MONTE CARLO LOOP
+# ---------------------------------------------------------
+total_steps <- length(denominators_to_test) * num_repeats
+pbar <- txtProgressBar(min = 0, max = total_steps, style = 3)
+counter <- 0
+
+for (d_idx in 1:length(denominators_to_test)) {
+  
+  current_denom <- denominators_to_test[d_idx]
+  
+  for (rep in 1:num_repeats) {
+    
+    # --- RESET SIMULATION ---
+    current_state <- original_initial_state
+    treatment_matrix <- matrix(0, nrow = num_agents, ncol = num_weeks_long + 1)
+    
+    # --- INITIAL TREATMENT ---
+    candidate_ids_0 <- which(current_state >= depression_threshold)
+    if (length(candidate_ids_0) > 0) {
+      num_treated_0 <- ceiling(length(candidate_ids_0) / current_denom)
+      nodes_to_treat_0 <- if (length(candidate_ids_0) == 1) candidate_ids_0 else sample(candidate_ids_0, num_treated_0)
+      treatment_matrix[nodes_to_treat_0, 1] <- 1
+    }
+    
+    # --- FAST SIMULATION LOOP ---
+    for (t in 1:num_weeks_long) {
+      previous_state <- current_state
+      
+      # 1. SLEs
+      is_event <- runif(num_agents) < population_df$Event_Prob
+      nodes_with_event <- which(is_event)
+      
+      # 2. SLE Effects
+      if (length(nodes_with_event) > 0) {
+        treated_mask <- treatment_matrix[nodes_with_event, t] == 1
+        current_state[nodes_with_event[!treated_mask]] <- 1 # Untreated
+        
+        idx_treated <- nodes_with_event[treated_mask]
+        if(length(idx_treated) > 0) {
+           current_state[idx_treated] <- previous_state[idx_treated] + 
+                                         (1 - previous_state[idx_treated]) * tau
+        }
+      }
+      
+      # 3. Interactions (FULLY VECTORIZED RANDOM MIXING: alpha = 0)
+      num_interactions <- round(num_agents * gamma) / 2
+      
+      if (num_interactions > 0) {
+        # Instant random sampling of all pairs
+        all_indices <- sample(1:num_agents, num_interactions * 2, replace = TRUE)
+        group_a <- all_indices[1:num_interactions]
+        group_b <- all_indices[(num_interactions + 1):(2 * num_interactions)]
+        
+        # Extract params
+        g_i <- population_df$Gender[group_a]
+        g_j <- population_df$Gender[group_b]
+        
+        nu_i_vec <- ifelse(g_i == "Female", nu_female, nu_male)
+        mu_i_vec <- ifelse(g_i == "Female", mu_female, mu_male)
+        nu_j_vec <- ifelse(g_j == "Female", nu_female, nu_male)
+        mu_j_vec <- ifelse(g_j == "Female", mu_female, mu_male)
+        
+        st_i <- current_state[group_a]
+        st_j <- current_state[group_b]
+        
+        # Vectorized Change Calculation
+        diff <- st_i - st_j
+        ch_i <- ifelse(st_i <= st_j, -nu_i_vec * diff, -mu_i_vec * diff)
+        ch_j <- ifelse(st_j <= st_i, -nu_j_vec * (-diff), -mu_j_vec * (-diff))
+        
+        # Apply changes
+        current_state[group_a] <- current_state[group_a] + ch_i
+        current_state[group_b] <- current_state[group_b] + ch_j
+      }
+      
+      # 4. Treatment Efficacy
+      nodes_in_tx <- which(treatment_matrix[, t] == 1)
+      if (length(nodes_in_tx) > 0) {
+        current_state[nodes_in_tx] <- current_state[nodes_in_tx] * psi
+      }
+      
+      # 5. Clamping (Vectorized)
+      current_state[current_state < 0] <- 0
+      current_state[current_state > 1] <- 1
+      
+      # 6. Policy / Next Week Assignment (Using current_denom)
+      if ((t + 1) <= num_weeks_long) {
+        active <- which(treatment_matrix[, t] == 1)
+        still_needs_help <- active[current_state[active] >= depression_threshold]
+        stays <- still_needs_help[runif(length(still_needs_help)) >= weekly_dropout_prob]
+        
+        all_sick <- which(current_state >= depression_threshold)
+        cap <- ceiling(length(all_sick) / current_denom)
+        
+        treatment_matrix[stays, t+1] <- 1
+        
+        slots <- cap - length(stays)
+        if (slots > 0) {
+          waitlist <- setdiff(all_sick, stays)
+          if (length(waitlist) > 0) {
+            new_admit <- if(length(waitlist)==1) waitlist else sample(waitlist, min(length(waitlist), slots))
+            treatment_matrix[new_admit, t+1] <- 1
+          }
+        }
+      }
+      
+    } # End Time Loop
+    
+    # Store Result for this Repetition
+    final_prev <- sum(current_state >= depression_threshold) / num_agents
+    monte_carlo_results <- rbind(monte_carlo_results, data.frame(
+      Denominator = current_denom,
+      Repetition = rep,
+      Final_Prevalence = final_prev
+    ))
+    
+    counter <- counter + 1
+    setTxtProgressBar(pbar, counter)
+    
+  } # End Repetition Loop
+} # End Denominator Loop
+close(pbar)
+
+# 3. AGGREGATE AND ANALYZE
+# ---------------------------------------------------------
+summary_stats <- monte_carlo_results %>%
+  group_by(Denominator) %>%
+  summarise(
+    Mean_Prevalence = mean(Final_Prevalence),
+    SD_Prevalence = sd(Final_Prevalence),
+    SE_Prevalence = sd(Final_Prevalence) / sqrt(n()), # Standard Error
+    Lower_CI = Mean_Prevalence - (1.96 * SE_Prevalence),
+    Upper_CI = Mean_Prevalence + (1.96 * SE_Prevalence)
+  )
+
+print(head(summary_stats))
+
+# 4. VISUALIZATION (With Error Bars)
+# ---------------------------------------------------------
+plot_robust <- ggplot(summary_stats, aes(x = Denominator, y = Mean_Prevalence)) +
+  geom_ribbon(aes(ymin = Lower_CI, ymax = Upper_CI), fill = "orange", alpha = 0.2) +
+  geom_line(color = "#D55E00", linewidth = 1.5) +
+  geom_point(size = 3, color = "black") +
+  geom_smooth(data = subset(summary_stats, Denominator <= 10), 
+              method = "lm", formula = y ~ x, se = FALSE, 
+              color = "red", linetype = "dashed", alpha = 0.5) +
+  scale_x_continuous(breaks = denominators_to_test, labels = paste0("1/", denominators_to_test)) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(title = "Burden of Disease: Robust Analysis (10 Years)",
+       subtitle = "Mean of 50 repetitions per point with 95% Confidence Intervals",
+       x = "Public Health Investment (Denominator)",
+       y = "Mean Depression Prevalence") +
+  theme_minimal(base_size = 14) +
+  theme(panel.grid.minor = element_blank())
+
+print(plot_robust)
+```
+
+# SCENARIO II: THE ISOLATION PARADOX (SINGLE PASS & MONTE CARLO ANALYSIS)
+*DESCRIPTION*: This script conducts a two-phase sensitivity analysis to determine the impact of social interaction volume on the macroscopic spread of depression. It tests the hypothesis of whether social isolation acts as a protective mechanism against contagion, or if it traps individuals in high-severity states by cutting off access to social recovery. The model includes:
+1) A predefined set of interaction volumes ($\gamma$), ranging from extreme isolation (1% of the population interacting weekly) to hyper-connectivity (100% interacting).
+
+2) A fixed baseline healthcare capacity (restricting treatment to 33% of depressed agents, denominator = 3).
+
+3) A purely well-mixed network (homophily $\alpha = 0$) to isolate the effect of interaction volume and maximize computational speed for the Monte Carlo repetitions.
+
+4) A two-phase execution: an initial single-pass loop to map the basic "Isolation Paradox" curve, followed by a highly optimized, fully vectorized Monte Carlo architecture (50 reps per scenario) to generate 95% confidence intervals.
+
+*WORKFLOW*:
+- Section 9: Execute the Single-Pass Sensitivity Analysis across all $\gamma$ values and visualize the initial curve.
+- Section 10: Execute the Robust Monte Carlo Analysis (Vectorized Meta-Loop), aggregate statistics (Means, SE, CIs), and visualize the robust structural tendencies of social isolation.
+
+```{r}
+# --- Section 9: The Isolation Paradox (Single Pass) ---
+cat("STEP 9: Running Interaction Volume Sensitivity Analysis (Single Pass)...\n")
+
+# 1. Define the 'Gamma' values to test (Fraction of population interacting)
+# 0.01 = Extreme Isolation
+# 0.20 = Current Baseline
+# 1.00 = Hyper-connectivity
+gamma_values_to_test <- c(0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0)
+
+# Baseline Capacity Denominator is FIXED for this scenario
+fixed_denom <- 3 
+
+# 2. Create data frame to store results
+isolation_sensitivity_results <- data.frame()
+
+# 3. Snapshot initial state
+original_population_df <- population_df
+original_initial_state <- population_df$Initial_State
+
+# 4. Start the Meta-Loop
+meta_progress_bar <- txtProgressBar(min = 0, max = length(gamma_values_to_test), style = 3)
+
+for (i in 1:length(gamma_values_to_test)) {
+  
+  current_gamma <- gamma_values_to_test[i]
+  
+  # --- RESET SIMULATION STATE ---
+  current_state <- original_initial_state
+  treatment_matrix <- matrix(0, nrow = num_agents, ncol = num_weeks + 1)
+  
+  # --- APPLY INITIAL TREATMENT POLICY (Using Fixed Baseline Capacity) ---
+  candidate_ids_0 <- which(current_state >= depression_threshold)
+  if (length(candidate_ids_0) > 0) {
+    num_treated_0 <- ceiling(length(candidate_ids_0) / fixed_denom)
+    nodes_to_treat_0 <- if (length(candidate_ids_0) == 1) candidate_ids_0 else sample(candidate_ids_0, num_treated_0)
+    treatment_matrix[nodes_to_treat_0, 1] <- 1
+  }
+  
+  # --- FAST SIMULATION LOOP ---
+  for (t in 1:num_weeks) {
+    previous_state <- current_state
+    
+    # 1. SLEs
+    is_event <- runif(num_agents) < population_df$Event_Prob
+    nodes_with_event <- which(is_event)
+    
+    # 2. Apply SLE Effects
+    if (length(nodes_with_event) > 0) {
+      treated_mask <- treatment_matrix[nodes_with_event, t] == 1
+      current_state[nodes_with_event[!treated_mask]] <- 1 # Untreated
+      
+      idx_treated <- nodes_with_event[treated_mask]
+      if(length(idx_treated) > 0) {
+         current_state[idx_treated] <- previous_state[idx_treated] + 
+                                       (1 - previous_state[idx_treated]) * tau
+      }
+    }
+    
+    # 3. Interactions (FULLY VECTORIZED RANDOM MIXING: alpha = 0)
+    num_interactions <- round(num_agents * current_gamma) / 2
+    
+    if (num_interactions > 0) {
+      # Since alpha = 0, we can sample everyone instantly in one line
+      all_indices <- sample(1:num_agents, num_interactions * 2, replace = TRUE)
+      idx_i <- all_indices[1:num_interactions]
+      idx_j <- all_indices[(num_interactions + 1):(2 * num_interactions)]
+      
+      # Extract params
+      g_i <- population_df$Gender[idx_i]
+      g_j <- population_df$Gender[idx_j]
+      
+      nu_i_vec <- ifelse(g_i == "Female", nu_female, nu_male)
+      mu_i_vec <- ifelse(g_i == "Female", mu_female, mu_male)
+      nu_j_vec <- ifelse(g_j == "Female", nu_female, nu_male)
+      mu_j_vec <- ifelse(g_j == "Female", mu_female, mu_male)
+      
+      st_i <- current_state[idx_i]
+      st_j <- current_state[idx_j]
+      
+      # Vectorized Change Calculation
+      diff <- st_i - st_j
+      ch_i <- ifelse(st_i <= st_j, -nu_i_vec * diff, -mu_i_vec * diff)
+      ch_j <- ifelse(st_j <= st_i, -nu_j_vec * (-diff), -mu_j_vec * (-diff))
+      
+      # Apply changes
+      current_state[idx_i] <- current_state[idx_i] + ch_i
+      current_state[idx_j] <- current_state[idx_j] + ch_j
+    }
+    
+    # 4. Apply Treatment Efficacy
+    nodes_in_tx <- which(treatment_matrix[, t] == 1)
+    if (length(nodes_in_tx) > 0) {
+      current_state[nodes_in_tx] <- current_state[nodes_in_tx] * psi
+    }
+    
+    # 5. Clamping (Vectorized)
+    current_state[current_state < 0] <- 0
+    current_state[current_state > 1] <- 1
+    
+    # 6. Assign Treatment for NEXT iteration (Fixed Baseline Capacity)
+    if ((t + 1) <= num_weeks) {
+      active <- which(treatment_matrix[, t] == 1)
+      still_needs_help <- active[current_state[active] >= depression_threshold]
+      stays <- still_needs_help[runif(length(still_needs_help)) >= weekly_dropout_prob]
+      
+      all_sick <- which(current_state >= depression_threshold)
+      cap <- ceiling(length(all_sick) / fixed_denom)
+      
+      treatment_matrix[stays, t+1] <- 1
+      
+      slots <- cap - length(stays)
+      if (slots > 0) {
+        waitlist <- setdiff(all_sick, stays)
+        if (length(waitlist) > 0) {
+          new_admit <- if(length(waitlist)==1) waitlist else sample(waitlist, min(length(waitlist), slots))
+          treatment_matrix[new_admit, t+1] <- 1
+        }
+      }
+    }
+  } # End of Simulation Loop (t)
+  
+  # --- RECORD RESULTS FOR THIS SCENARIO ---
+  final_avg_state <- mean(current_state)
+  final_prevalence <- sum(current_state >= depression_threshold) / num_agents
+  
+  isolation_sensitivity_results <- rbind(isolation_sensitivity_results, data.frame(
+    Gamma = current_gamma,
+    Avg_State = final_avg_state,
+    Prevalence = final_prevalence
+  ))
+  
+  setTxtProgressBar(meta_progress_bar, i)
+}
+close(meta_progress_bar)
+
+# --- VISUALIZATION: Single Pass Isolation Curve ---
+plot_iso_single <- ggplot(isolation_sensitivity_results, aes(x = Gamma, y = Prevalence)) +
+  geom_line(color = "steelblue", linewidth = 1.5) +
+  geom_point(size = 3, color = "black") +
+  geom_vline(xintercept = 0.2, linetype = "dashed", color = "red") +
+  annotate("text", x = 0.22, y = max(isolation_sensitivity_results$Prevalence), 
+           label = "Baseline (0.2)", color = "red", hjust = 0) +
+  scale_x_continuous(labels = scales::percent_format()) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(title = "The Isolation Paradox (Single Pass)",
+       subtitle = paste("Effect of Interaction Volume (Gamma) on Depression Prevalence (N =", num_agents, ")"),
+       x = "Interaction Volume (Gamma)",
+       y = "Final Prevalence of Depression (after 10 years)") +
+  theme_minimal(base_size = 14)
+
+print(plot_iso_single)
+```
+
+```{r}
+# --- Section 10: Robust Isolation Paradox (Monte Carlo) ---
+cat("STEP 10: Running ROBUST Isolation Analysis (50 Reps per Point, 10 Years)...\n")
+
+# 1. SETUP PARAMETERS
+num_repeats <- 50
+num_weeks_long <- 520
+monte_carlo_iso_results <- data.frame()
+
+# 2. THE MONTE CARLO LOOP
+total_steps <- length(gamma_values_to_test) * num_repeats
+pbar <- txtProgressBar(min = 0, max = total_steps, style = 3)
+counter <- 0
+
+for (g_idx in 1:length(gamma_values_to_test)) {
+  
+  current_gamma <- gamma_values_to_test[g_idx]
+  
+  for (rep in 1:num_repeats) {
+    
+    # --- RESET SIMULATION ---
+    current_state <- original_initial_state
+    treatment_matrix <- matrix(0, nrow = num_agents, ncol = num_weeks_long + 1)
+    
+    # --- INITIAL TREATMENT ---
+    candidate_ids_0 <- which(current_state >= depression_threshold)
+    if (length(candidate_ids_0) > 0) {
+      num_treated_0 <- ceiling(length(candidate_ids_0) / fixed_denom)
+      nodes_to_treat_0 <- if (length(candidate_ids_0) == 1) candidate_ids_0 else sample(candidate_ids_0, num_treated_0)
+      treatment_matrix[nodes_to_treat_0, 1] <- 1
+    }
+    
+    # --- FAST SIMULATION LOOP ---
+    for (t in 1:num_weeks_long) {
+      previous_state <- current_state
+      
+      # 1. SLEs
+      is_event <- runif(num_agents) < population_df$Event_Prob
+      nodes_with_event <- which(is_event)
+      
+      # 2. SLE Effects
+      if (length(nodes_with_event) > 0) {
+        treated_mask <- treatment_matrix[nodes_with_event, t] == 1
+        current_state[nodes_with_event[!treated_mask]] <- 1 
+        
+        idx_treated <- nodes_with_event[treated_mask]
+        if(length(idx_treated) > 0) {
+           current_state[idx_treated] <- previous_state[idx_treated] + 
+                                         (1 - previous_state[idx_treated]) * tau
+        }
+      }
+      
+      # 3. Interactions (FULLY VECTORIZED)
+      num_interactions <- round(num_agents * current_gamma) / 2
+      
+      if (num_interactions > 0) {
+        all_indices <- sample(1:num_agents, num_interactions * 2, replace = TRUE)
+        idx_i <- all_indices[1:num_interactions]
+        idx_j <- all_indices[(num_interactions + 1):(2 * num_interactions)]
+        
+        g_i <- population_df$Gender[idx_i]
+        g_j <- population_df$Gender[idx_j]
+        
+        nu_i_vec <- ifelse(g_i == "Female", nu_female, nu_male)
+        mu_i_vec <- ifelse(g_i == "Female", mu_female, mu_male)
+        nu_j_vec <- ifelse(g_j == "Female", nu_female, nu_male)
+        mu_j_vec <- ifelse(g_j == "Female", mu_female, mu_male)
+        
+        st_i <- current_state[idx_i]
+        st_j <- current_state[idx_j]
+        
+        diff <- st_i - st_j
+        ch_i <- ifelse(st_i <= st_j, -nu_i_vec * diff, -mu_i_vec * diff)
+        ch_j <- ifelse(st_j <= st_i, -nu_j_vec * (-diff), -mu_j_vec * (-diff))
+        
+        current_state[idx_i] <- current_state[idx_i] + ch_i
+        current_state[idx_j] <- current_state[idx_j] + ch_j
+      }
+      
+      # 4. Treatment Efficacy
+      nodes_in_tx <- which(treatment_matrix[, t] == 1)
+      if (length(nodes_in_tx) > 0) {
+        current_state[nodes_in_tx] <- current_state[nodes_in_tx] * psi
+      }
+      
+      # 5. Clamping
+      current_state[current_state < 0] <- 0
+      current_state[current_state > 1] <- 1
+      
+      # 6. Next Week Assignment
+      if ((t + 1) <= num_weeks_long) {
+        active <- which(treatment_matrix[, t] == 1)
+        still_needs_help <- active[current_state[active] >= depression_threshold]
+        stays <- still_needs_help[runif(length(still_needs_help)) >= weekly_dropout_prob]
+        
+        all_sick <- which(current_state >= depression_threshold)
+        cap <- ceiling(length(all_sick) / fixed_denom)
+        
+        treatment_matrix[stays, t+1] <- 1
+        
+        slots <- cap - length(stays)
+        if (slots > 0) {
+          waitlist <- setdiff(all_sick, stays)
+          if (length(waitlist) > 0) {
+            new_admit <- if(length(waitlist)==1) waitlist else sample(waitlist, min(length(waitlist), slots))
+            treatment_matrix[new_admit, t+1] <- 1
+          }
+        }
+      }
+    } # End Time Loop
+    
+    # Store Result
+    final_prev <- sum(current_state >= depression_threshold) / num_agents
+    monte_carlo_iso_results <- rbind(monte_carlo_iso_results, data.frame(
+      Gamma = current_gamma,
+      Repetition = rep,
+      Final_Prevalence = final_prev
+    ))
+    
+    counter <- counter + 1
+    setTxtProgressBar(pbar, counter)
+    
+  } # End Repetition Loop
+} # End Gamma Loop
+close(pbar)
+
+# 3. AGGREGATE AND ANALYZE
+summary_iso_stats <- monte_carlo_iso_results %>%
+  group_by(Gamma) %>%
+  summarise(
+    Mean_Prevalence = mean(Final_Prevalence),
+    SD_Prevalence = sd(Final_Prevalence),
+    SE_Prevalence = sd(Final_Prevalence) / sqrt(n()), 
+    Lower_CI = Mean_Prevalence - (1.96 * SE_Prevalence),
+    Upper_CI = Mean_Prevalence + (1.96 * SE_Prevalence)
+  )
+
+print(head(summary_iso_stats))
+
+# 4. VISUALIZATION (With Error Bars)
+plot_robust_iso <- ggplot(summary_iso_stats, aes(x = Gamma, y = Mean_Prevalence)) +
+  geom_ribbon(aes(ymin = Lower_CI, ymax = Upper_CI), fill = "lightblue", alpha = 0.4) +
+  geom_line(color = "steelblue", linewidth = 1.5) +
+  geom_point(size = 3, color = "black") +
+  geom_vline(xintercept = 0.2, linetype = "dashed", color = "red") +
+  annotate("text", x = 0.22, y = max(summary_iso_stats$Mean_Prevalence)*0.9, 
+           label = "Baseline (0.2)", color = "red", hjust = 0) +
+  scale_x_continuous(labels = scales::percent_format()) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(title = "The Isolation Paradox: Robust Analysis (10 Years)",
+       subtitle = "Mean of 50 repetitions per point with 95% Confidence Intervals",
+       x = "Interaction Volume (Gamma)",
+       y = "Mean Depression Prevalence") +
+  theme_minimal(base_size = 14)
+
+print(plot_robust_iso)
+```
